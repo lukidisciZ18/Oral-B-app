@@ -1,0 +1,329 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Sparkle Dash – Platforms MVP</title>
+<style>
+  html,body{height:100%;margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto}
+  #game-wrap{display:flex;align-items:center;justify-content:center;height:100%;background:linear-gradient(#e6f7ff,#d7f0ff)}
+  #game-container{width:900px;max-width:96vw;aspect-ratio:16/9;background:#bde7ff;border-radius:16px;box-shadow:0 12px 30px rgba(0,0,0,.14);position:relative;overflow:hidden}
+  canvas{width:100%;height:100%;display:block}
+  #hud{position:absolute;left:12px;top:12px;background:rgba(255,255,255,.8);padding:8px 12px;border-radius:999px;display:flex;gap:12px;align-items:center;font-size:14px}
+  #overlay{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;flex-direction:column;background:rgba(255,255,255,.85);text-align:center;padding:16px}
+  .btn{padding:10px 18px;border-radius:999px;border:none;background:linear-gradient(135deg,#00c4ff,#00e676);color:#fff;font-weight:700;cursor:pointer}
+  #jump-btn{position:absolute;right:16px;bottom:16px;width:68px;height:68px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-weight:700}
+  @media (hover:hover) and (pointer:fine){#jump-btn{display:none}}
+</style>
+</head>
+<body>
+<div id="game-wrap">
+  <div id="game-container">
+    <canvas id="game"></canvas>
+    <div id="hud">
+      <div>⭐ <strong id="score">0</strong></div>
+      <div>✨ <strong id="sparkles">0</strong></div>
+      <div>🦷 <strong id="lives">3</strong></div>
+      <div>🏆 <strong id="high">0</strong></div>
+    </div>
+    <div id="overlay">
+      <h1>🦷 Sparkle Dash</h1>
+      <p>Tap / press space to jump. Hold to jump higher. Land on platforms and collect sparkles — avoid sugar!</p>
+      <button id="start" class="btn">Play</button>
+    </div>
+    <button id="jump-btn" class="btn">Jump</button>
+  </div>
+</div>
+<script>
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const scoreEl = document.getElementById('score');
+const sparkEl = document.getElementById('sparkles');
+const livesEl = document.getElementById('lives');
+const highEl = document.getElementById('high');
+const overlay = document.getElementById('overlay');
+const startBtn = document.getElementById('start');
+const jumpBtn = document.getElementById('jump-btn');
+
+// make canvas focusable so keyboard events reliably work without clicking the page
+canvas.tabIndex = 0;
+
+let DPR = Math.max(1, window.devicePixelRatio || 1);
+function resize(){
+  const rect = canvas.getBoundingClientRect();
+  canvas.width = Math.floor(rect.width * DPR);
+  canvas.height = Math.floor(rect.height * DPR);
+  ctx.setTransform(DPR,0,0,DPR,0,0);
+}
+window.addEventListener('resize', resize);
+resize();
+
+// Physics & gameplay constants
+const GRAVITY = 0.9;
+const BASE_JUMP = -16; // initial jump velocity
+// Allow holding jump up to 1000ms (1 second). After that gravity returns and player falls.
+const MAX_HOLD = 1000; // ms additional hold reduces gravity
+// Force applied while holding jump (negative => upward), applied over time (per second)
+const HOLD_FORCE = -12;
+const BASE_SPEED = 220; // pixels/sec scroll speed
+const RUN_SPEED = 60; // player ground forward speed (px/sec)
+// Parabolic jump settings: whole up-and-down cycle lasts MAX_HOLD (1s)
+const JUMP_HEIGHT = 160; // peak height in pixels
+// (No extra horizontal boost during jump; player keeps RUN_SPEED)
+
+// Game state
+let player, platforms, sparkles, sugars, score, sparkleCount, lives, gameOver, lastPlatformX, lastTime;
+let highScore = parseInt(localStorage.getItem('sd_high')||'0',10)||0; highEl.textContent = highScore;
+
+// Input state
+let pointerDown = false; let holdStart = 0;
+
+function initState(){
+  const w = canvas.width / DPR, h = canvas.height / DPR;
+  // place player on the initial ground platform so jump works immediately
+  const groundY = Math.floor(h*0.78);
+  player = {x: w*0.18, y: groundY - 64, w:64, h:64, vy:0, vx:RUN_SPEED, onGround:true, invuln:0, jumping:false, holdRemaining:0, jumpElapsed:0, jumpOriginY:0, inParabola:false};
+  platforms = [];
+  sparkles = [];
+  sugars = [];
+  // bias value that makes platform heights trend up/down irregularly
+  platformTrend = 0;
+  score = 0; sparkleCount = 0; lives = 3; gameOver = false; lastPlatformX = 0; lastTime = 0;
+  spawnInitialPlatforms(); updateHUD();
+}
+
+function updateHUD(){ scoreEl.textContent = Math.floor(score); sparkEl.textContent = sparkleCount; livesEl.textContent = lives; }
+
+function spawnInitialPlatforms(){
+  const w = canvas.width/DPR, h = canvas.height/DPR;
+  const groundY = Math.floor(h*0.78);
+  platforms.push({x:-100, y:groundY, w:600, h:12, isGround:true});
+  lastPlatformX = platforms[0].x + platforms[0].w;
+  // create a denser initial field of platforms
+  for(let i=0;i<10;i++) spawnPlatform();
+}
+
+function spawnPlatform(){
+  const w = canvas.width/DPR, h = canvas.height/DPR;
+  const difficulty = Math.min(3, 1 + score/1000);
+  // bias gaps a bit smaller so there are more platforms
+  const minGap = 60 + difficulty*6; const maxGap = 130 + difficulty*25;
+  const gap = minGap + Math.random()*(maxGap-minGap);
+  const minY = h*0.35, maxY = h*0.85;
+  const prevY = platforms.length? platforms[platforms.length-1].y : h*0.75;
+  // irregular downward-trending pattern: random delta biased downward with a drifting trend
+  const biasDelta = (Math.random()*110 - 20); // -20 .. +90 (downward bias)
+  // slowly change the trend to make clusters go down or slightly up occasionally
+  platformTrend += (Math.random()-0.5) * 30; // change trend by +/-15 per platform
+  platformTrend = Math.max(-80, Math.min(160, platformTrend));
+  let newY = prevY + biasDelta + platformTrend*0.02;
+  newY = Math.max(minY, Math.min(maxY, newY));
+  const pW = 80 + Math.random()*180;
+  const x = lastPlatformX + gap;
+  platforms.push({x, y:newY, w:pW, h:12});
+  lastPlatformX = x + pW;
+  if(Math.random() < 0.7){
+    const sx = x + 20 + Math.random()*(pW-40);
+    sparkles.push({x:sx, y:newY-28, r:10});
+  }
+}
+
+function spawnSugar(){
+  const w = canvas.width/DPR, h = canvas.height/DPR;
+  if(Math.random()<0.6){
+    sugars.push({x:w+40, y: h*0.5 + (Math.random()-0.5)*200, vx: - (120 + Math.random()*240), r:20});
+  } else {
+    sugars.push({x:w*0.6 + Math.random()*w*0.4, y:-20, vx: -80 - Math.random()*120, vy: 60+Math.random()*160, r:18});
+  }
+}
+
+// Controls
+window.addEventListener('keydown', e=>{ 
+  if(e.code==='Space'){
+    // ignore OS-level key repeat
+    if(e.repeat) return;
+    e.preventDefault();
+    if(overlay.style.display !== 'none') return;
+    startJump();
+  }
+});
+window.addEventListener('keyup', e=>{ if(e.code==='Space') endJump(); });
+canvas.addEventListener('pointerdown', e=>{ if(overlay.style.display !== 'none') return; startJump(); });
+canvas.addEventListener('pointerup', e=>{ endJump(); });
+jumpBtn.addEventListener('pointerdown', e=>{ e.preventDefault(); if(overlay.style.display !== 'none') return; startJump(); });
+jumpBtn.addEventListener('pointerup', e=>{ endJump(); });
+
+function startJump(){
+  if(gameOver) return;
+  pointerDown = true; holdStart = performance.now();
+  // Start a jump only when on the ground
+  if(player && player.onGround){
+    // begin deterministic parabolic jump over MAX_HOLD milliseconds
+    player.onGround = false;
+    player.jumping = true;
+    player.inParabola = true;
+    player.jumpElapsed = 0;
+    player.jumpOriginY = player.y;
+    player.holdRemaining = MAX_HOLD;
+    // keep horizontal speed unchanged (RUN_SPEED)
+    player.vx = RUN_SPEED;
+  }
+}
+function endJump(){
+  pointerDown = false;
+  holdStart = 0;
+  if(player) player.jumpStart = 0;
+  // don't clear holdRemaining here — a single tap still provides the full MAX_HOLD upward time
+}
+
+function rectsCollide(a,b){ return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y && a.y + a.h > b.y; }
+
+function update(dt){
+  const w = canvas.width/DPR, h = canvas.height/DPR;
+  if(gameOver) return;
+  const speedMul = 1 + Math.min(3, score/1500);
+  const scroll = BASE_SPEED * speedMul * dt;
+  platforms.forEach(p=>p.x -= scroll);
+  sparkles.forEach(s=>s.x -= scroll);
+  sugars.forEach(s=>{ s.x += s.vx * dt; s.y += (s.vy||0) * dt; });
+
+  // If player is standing on a platform, slowly advance the player toward the platform edge
+  if (player && player.onGround && !gameOver) {
+    // find the platform under the player's center
+    const pxCenter = player.x + player.w * 0.5;
+    let currentPlat = null;
+    for (let p of platforms) {
+      if (pxCenter >= p.x && pxCenter <= p.x + p.w) { currentPlat = p; break; }
+    }
+    if (currentPlat) {
+      const maxX = currentPlat.x + currentPlat.w - player.w - 6; // keep a small margin
+      // advance player to the right but don't overshoot the platform edge
+      player.x = Math.min(player.x + RUN_SPEED * dt, maxX);
+      // ensure ground vx matches run speed
+      player.vx = RUN_SPEED;
+    }
+  }
+
+  // ensure a denser, filled-ahead set of platforms so player sees many platforms
+  while(lastPlatformX - (platforms[0]?.x||0) < w * 3){
+    spawnPlatform();
+  }
+  if(Math.random() < 0.02*speedMul) spawnSugar();
+
+  // Parabolic deterministic jump: while inParabola, compute y directly following a parabola
+  if(player && player.inParabola){
+    const prevY = player.y;
+    player.jumpElapsed += dt*1000; // ms
+    const t = Math.min(player.jumpElapsed, MAX_HOLD);
+    const s = t / MAX_HOLD; // 0..1
+    // parabola that starts/ends at 0 and peaks at -JUMP_HEIGHT at s=0.5: -4*h*s*(1-s)
+    const offset = -4 * JUMP_HEIGHT * s * (1 - s);
+    player.y = player.jumpOriginY + offset;
+    player.holdRemaining = Math.max(0, MAX_HOLD - t);
+    // apply horizontal momentum in air for smooth transitions
+    // player.x += (player.vx || 0) * dt;
+    // no horizontal movement while in air — horizontal motion comes from world scroll and ground-run only
+
+    // detect landing on any platform during parabola (if descending and crosses platform)
+    if(t >= MAX_HOLD){
+      // parabola finished; exit and let gravity handle final state
+      player.inParabola = false;
+      player.jumping = false;
+      player.vy = 0;
+    } else {
+      // check collision while in parabola: if player feet hit platform, snap and end parabola
+      for(let i=0;i<platforms.length;i++){
+        const p = platforms[i];
+        const prevFeet = prevY + player.h;
+        const curFeet = player.y + player.h;
+        // require horizontal overlap with the platform to be able to land on it
+        // allow a small horizontal tolerance so landings feel smoother
+        const horizOverlap = (player.x + player.w > p.x - 8) && (player.x < p.x + p.w + 8);
+        if(horizOverlap && prevFeet <= p.y + 6 && curFeet >= p.y){
+          // landed
+          player.y = p.y - player.h; player.vy = 0; player.onGround = true; player.jumping = false; player.inParabola = false; player.holdRemaining = 0; 
+          // settle horizontal speed to ground run
+          player.vx = RUN_SPEED;
+          // clamp x not to overshoot platform edge
+          const maxX = p.x + p.w - player.w - 6; if(player.x > maxX) player.x = maxX;
+          break;
+        }
+      }
+      // if landed ended parabola, ensure break
+    }
+  } else {
+    // normal physics
+    // Apply hold-to-rise as backup (gentle upward while holdRemaining remains)
+    if(player.jumping && player.holdRemaining > 0){
+      const applyMs = Math.min(player.holdRemaining, dt*1000);
+      player.vy += (HOLD_FORCE) * (applyMs/1000) * (60/16.67);
+      player.holdRemaining -= applyMs;
+    } else {
+      player.vy += GRAVITY * dt * 60/16.67;
+    }
+    player.y += player.vy * dt * 60/16.67;
+    // apply horizontal movement in air if any
+    // if(!player.onGround){ player.x += (player.vx || 0) * dt; }
+    // no horizontal movement while in air
+    // ground movement is handled by ground-run logic above
+  }
+  // if parabola ended without landing, ensure player starts falling
+  if(player && !player.inParabola && !player.onGround && player.vy === 0){
+    player.vy = 2; // small downward start so gravity takes over
+  }
+
+  player.onGround = false;
+  for(let i=0;i<platforms.length;i++){
+    const p = platforms[i];
+    if(player.x + player.w > p.x && player.x < p.x + p.w){
+      if(player.y + player.h <= p.y + 6 && player.y + player.h + player.vy * dt * 60/16.67 >= p.y){
+        player.y = p.y - player.h; player.vy = 0; player.onGround = true; player.jumping = false; player.jumpStart = 0; player.holdRemaining = 0; break;
+      }
+    }
+  }
+  const groundMax = h - 12 - player.h;
+  if(player.y > groundMax){ player.y = groundMax; player.vy = 0; player.onGround = true; }
+  if(player.y > groundMax){ player.jumping = false; player.jumpStart = 0; }
+
+  while(platforms.length && platforms[0].x + platforms[0].w < -200) platforms.shift();
+  while(sparkles.length && sparkles[0].x < -100) sparkles.shift();
+  sugars = sugars.filter(s=> s.x > -200 && s.y < h + 200 );
+
+  for(let i=sparkles.length-1;i>=0;i--){ const s = sparkles[i]; if(dist(player.x+player.w/2,player.y+player.h/2,s.x,s.y) < 40){ sparkleCount++; score+=30; sparkles.splice(i,1); updateHUD(); }}
+
+  if(player.invuln>0) player.invuln -= dt*1000;
+  else{
+    for(let i=sugars.length-1;i>=0;i--){ const s = sugars[i]; if(dist(player.x+player.w/2,player.y+player.h/2,s.x,s.y) < (s.r+20)){
+        sugars.splice(i,1); lives--; player.invuln = 900; player.vy = -8; if(lives<=0){ gameOver = true; onGameOver(); } updateHUD(); break; }
+    }}
+
+  score += (BASE_SPEED * speedMul * dt) * 0.02; updateHUD();
+}
+
+function dist(ax,ay,bx,by){ const dx=ax-bx, dy=ay-by; return Math.sqrt(dx*dx+dy*dy); }
+
+function onGameOver(){ if(Math.floor(score) > highScore){ highScore = Math.floor(score); localStorage.setItem('sd_high',String(highScore)); highEl.textContent = highScore; overlay.querySelector('h1').textContent = 'New High Score! 🎉'; }
+  else overlay.querySelector('h1').textContent = 'Game Over';
+  overlay.style.display = 'flex'; overlay.querySelector('p')?.remove?.(); startBtn.textContent = 'Play again'; }
+
+function draw(){
+  const w = canvas.width/DPR, h = canvas.height/DPR;
+  ctx.clearRect(0,0,w,h);
+  const grd = ctx.createLinearGradient(0,0,0,h); grd.addColorStop(0,'#bfefff'); grd.addColorStop(1,'#d7f0ff'); ctx.fillStyle = grd; ctx.fillRect(0,0,w,h);
+  ctx.fillStyle = '#fff'; ctx.strokeStyle='#dfeff0'; ctx.lineWidth=2;
+  platforms.forEach(p=>{ ctx.fillStyle='#ffffff'; ctx.fillRect(p.x, p.y, p.w, 12); ctx.strokeRect(p.x, p.y, p.w, 12); });
+  sparkles.forEach(s=>{ ctx.save(); ctx.translate(s.x,s.y); ctx.fillStyle='#ffd740'; ctx.beginPath(); ctx.moveTo(0,-8); ctx.lineTo(6,0); ctx.lineTo(0,8); ctx.lineTo(-6,0); ctx.closePath(); ctx.fill(); ctx.restore(); });
+  ctx.fillStyle='#ffb3b3'; ctx.strokeStyle='#ff8a80'; sugars.forEach(s=>{ ctx.beginPath(); ctx.rect(s.x-s.r/2, s.y-s.r/2, s.r, s.r); ctx.fill(); ctx.stroke(); });
+  ctx.save(); if(player.invuln>0 && Math.floor(player.invuln/100) % 2 === 0) ctx.globalAlpha = 0.4; ctx.translate(player.x, player.y); ctx.fillStyle = '#ffffff'; const pw = player.w, ph = player.h; ctx.beginPath(); ctx.moveTo(pw*0.2,0); ctx.quadraticCurveTo(pw*0.5, -ph*0.36, pw*0.8,0); ctx.lineTo(pw*0.9, ph*0.8); ctx.lineTo(pw*0.65, ph); ctx.lineTo(pw*0.35, ph); ctx.lineTo(pw*0.1, ph*0.8); ctx.closePath(); ctx.fill(); ctx.fillStyle='#01579b'; ctx.beginPath(); ctx.arc(pw*0.35, ph*0.4, 5,0,Math.PI*2); ctx.arc(pw*0.65, ph*0.4, 5,0,Math.PI*2); ctx.fill(); ctx.restore();
+}
+
+let rafId; function loop(ts){ if(!lastTime) lastTime=ts; const dt=(ts-lastTime)/1000; lastTime=ts; update(dt); draw(); rafId=requestAnimationFrame(loop); }
+
+startBtn.addEventListener('click', ()=>{ overlay.style.display='none'; initState(); lastTime=0; if(rafId) cancelAnimationFrame(rafId); rafId=requestAnimationFrame(loop); // focus canvas so keyboard works immediately
+  try{ canvas.focus(); }catch(e){}
+});
+window.addEventListener('visibilitychange', ()=>{ if(document.hidden){ if(rafId) cancelAnimationFrame(rafId); } else { lastTime=0; rafId=requestAnimationFrame(loop); }});
+
+</script>
+</body>
+</html>
